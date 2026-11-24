@@ -487,7 +487,7 @@ class Menu_functions_VIDEO(Data_Frame):
         elif ~dat.vid_creation_time.get():
             showinfo(title='Creation time',message='Creation time is the LAST frame of the video')
             
-    def load_avi(self,dat,filename = ""):
+    def load_avi(self,dat,filename = "",expected_start = None,expected_end = None):
         ############
         # load_avi #
         ############
@@ -582,6 +582,33 @@ class Menu_functions_VIDEO(Data_Frame):
 
                     dat.vid_start_date = vid_start_date
                     print("adjusted date: " + str(dat.vid_start_date))
+
+                    #Sanity check (only for videos that have not been manually synced):
+                    #successive clips are assumed to follow each other with no gap,
+                    #so this clip should start where the previous clip ended (Next video),
+                    #or end where the following clip started (Previous video)
+                    if expected_start is not None:
+                        neighbour_msg = "does not follow on from the previous video"
+                        reason_msg = "end of previous video"
+                    elif expected_end is not None and dat.fps > 0:
+                        expected_start = expected_end - pd.Timedelta(seconds = dat.frame_count / dat.fps)
+                        neighbour_msg = "does not run up to the start of the following video"
+                        reason_msg = "start of following video minus this video's duration"
+                    if expected_start is not None:
+                        tolerance = getattr(dat, "vid_gap_tolerance", 2.0) #seconds
+                        gap = (dat.vid_start_date - expected_start).total_seconds()
+                        print(f"Expected start: {expected_start} (gap {gap:+.2f} s)")
+                        if abs(gap) > tolerance:
+                            res = tk.messagebox.askyesno(
+                                "Video timestamp check",
+                                f"The timestamp of {os.path.basename(dat.vid1)} {neighbour_msg}.\n\n"
+                                f"Metadata start:  {dat.vid_start_date}\n"
+                                f"Expected start:  {expected_start}\n"
+                                f"Difference:  {gap:+.2f} s\n\n"
+                                f"Use the expected start time ({reason_msg})?")
+                            if res:
+                                dat.vid_start_date = expected_start
+                                print("start date overridden: " + str(dat.vid_start_date))
 
                 dat.frame_date=dat.vid_start_date
 
@@ -3896,6 +3923,14 @@ class Button_functions(Data_Frame):
     ##        wd =
         files = sorted(os.listdir(dat.wd))
 
+        #Expected start of the next clip = start of the current clip + its duration
+        expected_start = None
+        try:
+            if dat.video_loaded and dat.fps > 0:
+                expected_start = dat.vid_start_date + pd.Timedelta(seconds = dat.frame_count / dat.fps)
+        except Exception as e:
+            print(f"Could not compute expected start: {e}")
+
         if(dat.v_num < len(files)):
             # print(files[dat.v_num])
             dat.v_num = dat.v_num + 1
@@ -3905,7 +3940,7 @@ class Button_functions(Data_Frame):
             # print(dat.v_num)
             print(files[dat.v_num])
             dat.vid1 = dat.wd + "/" + files[dat.v_num]
-            Menu_functions_VIDEO.load_avi(self,dat,dat.vid1)
+            Menu_functions_VIDEO.load_avi(self,dat,dat.vid1,expected_start = expected_start)
     #
     #
     #
@@ -4078,6 +4113,10 @@ class Button_functions(Data_Frame):
     def prev_vid(self,dat):
 
         files = sorted(os.listdir(dat.wd))
+
+        #The previous clip should end where the current clip starts
+        expected_end = dat.vid_start_date if dat.video_loaded else None
+
         # print(files[dat.v_num])
         dat.v_num = dat.v_num - 1
         # print(files[dat.v_num])
@@ -4090,7 +4129,7 @@ class Button_functions(Data_Frame):
 
             dat.vid1 = dat.wd + "/" +files[dat.v_num]
 
-            Menu_functions_VIDEO.load_avi(self,dat,dat.vid1)
+            Menu_functions_VIDEO.load_avi(self,dat,dat.vid1,expected_end = expected_end)
 
     #         dat.vid = cv2.VideoCapture(dat.vid1)
     #         dat.frame = 0
