@@ -7,15 +7,15 @@
 # ===== Configuration =====
 VENV_NAME="venv_vantage"
 REQUIRED_MAJOR="3"
-REQUIRED_MINOR="12"
+REQUIRED_MINOR="14"
 
 echo "Checking Python installation..."
 
 # ===== Python candidates =====
-PY_CANDIDATES=("python3.12" "python3" "python")
+PY_CANDIDATES=("python3.14" "python3" "python")
 PY_FOUND=""
 
-# ---- Find a Python 3.12.x installation ----
+# ---- Find a Python 3.14.x installation ----
 for p in "${PY_CANDIDATES[@]}"; do
     if command -v "$p" >/dev/null 2>&1; then
         VERSION=$("$p" --version 2>&1 | awk '{print $2}')
@@ -32,12 +32,12 @@ done
 
 if [ -z "$PY_FOUND" ]; then
     echo ""
-    echo "No Python 3.12 installation found in PATH."
-    echo "Please install Python 3.12.x from:"
-    echo "https://www.python.org/downloads/release/python-3122/"
+    echo "No Python 3.14 installation found in PATH."
+    echo "Please install Python 3.14.x from:"
+    echo "https://www.python.org/downloads/"
     echo ""
     echo "On macOS, you can also use Homebrew:"
-    echo "brew install python@3.12"
+    echo "brew install python@3.14"
     exit 1
 fi
 
