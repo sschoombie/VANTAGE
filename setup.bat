@@ -2,7 +2,8 @@
 setlocal
 
 REM ===== Required versions =====
-set REQUIRED_PYTHON=3.12.2
+REM Any Python 3.14.x is accepted
+set REQUIRED_PYTHON=3.14
 set VENV_NAME=venv_vantage
 
 echo Checking Python installation...
@@ -12,8 +13,9 @@ set PY_FOUND=
 for /f "delims=" %%p in ('where python') do (
     for /f "tokens=2" %%v in ('"%%p" --version 2^>^&1') do (
         echo Checking Python at %%p: version %%v
-        if "%%v"=="%REQUIRED_PYTHON%" (
-            set PY_FOUND=%%p
+        echo %%v| findstr /b /c:"%REQUIRED_PYTHON%." >nul
+        if not errorlevel 1 (
+            set "PY_FOUND=%%p"
             goto :PYTHON_OK
         )
     )
@@ -22,9 +24,9 @@ for /f "delims=" %%p in ('where python') do (
 :PYTHON_OK
 if "%PY_FOUND%"=="" (
     echo.
-    echo No Python %REQUIRED_PYTHON% installation found in PATH.
+    echo No Python %REQUIRED_PYTHON%.x installation found in PATH.
     echo Please install Python %REQUIRED_PYTHON% from:
-    echo https://www.python.org/downloads/release/python-3122/
+    echo https://www.python.org/downloads/
     echo IMPORTANT: Check "Add Python to PATH" during install.
     pause
     exit /b
