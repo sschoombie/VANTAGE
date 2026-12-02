@@ -1,0 +1,6 @@
+# Python build files
+__pycache__/
+*.py[cod]
+
+# Virtual environment created by setup.bat / setup.sh
+venv_vantage/
