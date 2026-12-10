@@ -4,7 +4,10 @@ import tkinter as tk
 import matplotlib
 matplotlib.use('TkAgg')
 import matplotlib.dates as mdates
+from matplotlib.lines import Line2D
+import pandas as pd
 from datetime import timedelta
+import time
 import numpy as np
 from pytz import utc
 
@@ -40,6 +43,12 @@ class Data_Frame:
         self.sub_max = sub_max  #Pointer to the LAST datapoint to be plotted
         self.zoom_idx = -1      #Pointer to the selected data point (green line - middle mouse button)
         self.zoom_ipick = 0     #Holder for a point selected by the user
+        #Frame line: solid green line on the zoom plot at the time of the video frame shown. It is drawn on its own
+        #(blitting) over a saved copy of the plot, so it can move on every frame without redrawing the plot.
+        self.frame_time = None  #Time of the video frame shown (data clock)
+        self.frame_line = None
+        self.zoom_bg = None     #Saved copy of the zoom plot without the frame line
+        self.frame_line_shown = 0.0   #When the frame line was last moved (during playback it moves 10 times a second)
         self.zoom_int = 1       #Interval for plots (i.e. interval between points - this will increase with more data to assist plotting)
         self.current_label_col = "PCE"
         self.all_label_col = ["PCE"]
@@ -82,7 +91,6 @@ class Data_Frame:
         self.bright = 0                   #Brighten image - 0 = no; 1 = yes
         self.bsquash = True               #Is the squased image present?
         self.key = 0                      #Holder for the key being pressed on the keyboard
-        self.vid_creation_time = tk.BooleanVar()  #TEMP FIX - this is for AVI files where the creation date is the first frame, not the last
         self.cam_type = tk.StringVar(value="ZS")              #Camera type - the default is Zoolog Solutions camera
         
         #Variables used in interactive widgets (e.g. sliders, or checkboxes)
@@ -133,16 +141,78 @@ class Data_Frame:
         self.plot_columns(self.ax_zoom, np.arange(self.sub_min, self.sub_max, self.zoom_int))
         self.ax_zoom.legend(loc='center left', bbox_to_anchor=(0.9, 0.5))
         #Green line - either the given time, or the last selected point if it is in view
+        #(dashed: the solid green line is the video frame shown - see follow_frame)
         if green_at is not None:
-            self.vline3 = self.ax_zoom.axvline(x = green_at, color = 'green')
+            self.vline3 = self.ax_zoom.axvline(x = green_at, color = 'green', linestyle = '--')
         elif self.sub_min < self.zoom_idx < self.sub_max:
-            self.vline3 = self.ax_zoom.axvline(x = self.zoom_ipick, color = 'green')
+            self.vline3 = self.ax_zoom.axvline(x = self.zoom_ipick, color = 'green', linestyle = '--')
         #Blue/red lines - the marked selection (dive_min/dive_max) if it is in view
         if self.sub_min < self.dive_max < self.sub_max:
             self.vline4 = self.ax_zoom.axvline(x = self.dive_max_ipick, color = 'blue')
         if self.sub_min < self.dive_min < self.sub_max:
             self.vline5 = self.ax_zoom.axvline(x = self.dive_min_ipick, color = 'red')
         self.figure_zoom.canvas.draw()
+
+    def on_zoom_draw(self, event = None):
+        #After every full draw of the zoom plot: save a copy of it (without the frame line), then draw the frame line
+        canvas = self.figure_zoom.canvas
+        self.zoom_bg = canvas.copy_from_bbox(self.figure_zoom.bbox)
+        if self.frame_line is None or self.frame_line not in self.ax_zoom.lines:
+            #The zoom plot was cleared - make the line again (added as an artist, so it does not change the axis limits)
+            self.frame_line = Line2D([0, 0], [0, 1], transform = self.ax_zoom.get_xaxis_transform(),
+                                     color = 'green', linewidth = 1.5, animated = True)
+            self.ax_zoom.add_artist(self.frame_line)
+        self._draw_frame_line()
+
+    def _frame_in_view(self):
+        if self.frame_time is None:
+            return False
+        times = self.df.iloc[:, self.time_col]
+        return times.iloc[self.sub_min] <= self.frame_time <= times.iloc[self.sub_max]
+
+    def _draw_frame_line(self):
+        if not self._frame_in_view():
+            return
+        x = mdates.date2num(pd.Timestamp(self.frame_time).to_pydatetime())
+        self.frame_line.set_xdata([x, x])
+        self.ax_zoom.draw_artist(self.frame_line)
+
+    def follow_frame(self, when):
+        #Show the time of the video frame (when) on the zoom plot. If it is outside the plotted data, the zoom
+        #window (same width) is centred on it and the plot redrawn; otherwise only the line is moved (fast,
+        #so this can run on every frame during playback).
+        if not self.df_loaded or getattr(self, "figure_zoom", None) is None or when is None or pd.isna(when):
+            return
+        self.frame_time = when
+        try:
+            if not self._frame_in_view():
+                times = self.df.iloc[:, self.time_col]
+                row = int(times.searchsorted(when))
+                width = self.sub_max - self.sub_min
+                old = (self.sub_min, self.sub_max)
+                self.sub_min = row - width // 2
+                self.sub_max = self.sub_min + width
+                if self.sub_min < 0:
+                    self.sub_min, self.sub_max = 0, width
+                self.clamp_window()
+                if (self.sub_min, self.sub_max) != old:
+                    self.redraw_zoom()          #the frame line is drawn after the redraw (on_zoom_draw)
+                    self.redraw_main_lines()
+                return
+            if self.zoom_bg is None or self.frame_line is None or self.frame_line not in self.ax_zoom.lines:
+                self.figure_zoom.canvas.draw()
+                return
+            #During playback the line moves 10 times a second (moving it on every frame slows playback down)
+            now = time.monotonic()
+            if self.playing and now - self.frame_line_shown < 0.1:
+                return
+            self.frame_line_shown = now
+            canvas = self.figure_zoom.canvas
+            canvas.restore_region(self.zoom_bg)
+            self._draw_frame_line()
+            canvas.blit(self.ax_zoom.bbox)
+        except (AttributeError, IndexError, TypeError, ValueError, tk.TclError) as e:
+            print("Could not show the frame on the data:", e)
 
     def redraw_main_lines(self):
         #Move the red lines on the main plot to the edges of the zoom window
@@ -177,6 +247,13 @@ class Data_Frame:
         ipick = mdates.num2date(event.xdata,utc)
         idx = (np.abs(self.df.iloc[:,self.time_col] - ipick)).argmin()
         return idx, ipick
+
+    def select_point(self, when):
+        #Select a time on the data, as a middle click does: the dashed green line, and the point SYNC matches
+        #the current video frame to (dat.IMU_date)
+        self.IMU_date = when
+        self.zoom_idx = int((np.abs(self.df.iloc[:,self.time_col] - when)).argmin())
+        self.zoom_ipick = pd.Timestamp(when).to_pydatetime()
 
     #########################################################
     # Mouse events                                          #

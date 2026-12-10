@@ -35,7 +35,7 @@ import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider
 
 import pandas as pd
-from datetime import datetime,timedelta
+from datetime import datetime,timedelta,timezone
 import time
 
 import sys
@@ -48,6 +48,8 @@ from pytz import utc
 
 import subprocess
 import json
+import struct
+import re
 
 from Data_Frame import Data_Frame, temp_Data_Frame
 
@@ -120,77 +122,306 @@ def ask_column(self, title, options, prompt = "Choose a column", initial = "Sele
             wtemp.destroy()
     tk.Button(wtemp,text = "Apply",command = tapply).grid(row = 2, column = 0)
     self.wait_window(wtemp)
+    give_back_focus(self)
     return result[0] if result else None
 
 def format_time(ts):
     #Timestamp as text with milliseconds, e.g. 2022-01-07 11:33:48.120
     return ts.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
 
-def creation_time_shift(dat):
-    #Difference between a video's creation time (from the file metadata) and its start on the data clock:
-    #the video offset, plus the clip length when the creation time is the FIRST frame (menu option)
-    shift = pd.Timedelta(dat.video_offset)
-    if dat.vid_creation_time.get() == 1:
-        shift = shift + pd.Timedelta(seconds = dat.frame_count / dat.fps)
-    return shift
+#############################################################
+# Video start times                                         #
+#                                                           #
+# vt.csv 'Timestamp' is the time of the FIRST frame of each #
+# video on the camera clock. It is confirmed by the user    #
+# once per video (window showing the first frame, with an   #
+# estimate from the file times), and 'start_source' says    #
+# where it came from (creation, modified, clip_number,      #
+# typed, vt.csv). On the data clock a video starts at       #
+# Timestamp + video_offset (its own sync, or the offset of  #
+# the nearest synced video).                                #
+#############################################################
+def vt_start_confirmed(dat, row):
+    #True if the camera start time of the video in this row of vt.csv has been confirmed
+    if row is None or "start_source" not in dat.vt.columns:
+        return False
+    source = dat.vt.loc[row, "start_source"]
+    return pd.notna(source) and str(source).strip() not in ("", "nan", "NA") and pd.notna(dat.vt.loc[row, "Timestamp"])
 
-def ask_video_start(self, dat, video_name, problem, reason, expected_start):
-    #Ask how to fix a video start time that does not fit with the neighbouring video:
-    #use the expected (auto) time, type the video creation time (pre-filled with the expected
-    #creation time), or keep the metadata time.
-    #Everything shown and typed is the video CREATION time (as in the file metadata); it is
-    #converted to the data clock with the current video offset.
-    #Returns the chosen start time on the data clock, or None to keep the metadata time.
-    shift = creation_time_shift(dat)
-    metadata_creation = dat.vid_start_date - shift
-    expected_creation = expected_start - shift
-    gap = (metadata_creation - expected_creation).total_seconds()
-    w = tk.Toplevel(self)
-    w.title("Video timestamp check")
-    w.attributes('-topmost',True)
-    w.resizable(False, False)
+def camera_start(dat, video_name):
+    #Confirmed time of the first frame of a video on the camera clock, or None
+    row = vt_row(dat, video_name)
+    if not vt_start_confirmed(dat, row):
+        return None
+    return dat.vt.loc[row, "Timestamp"]
+
+def prepare_vt(vt):
+    #Column types of the video-times table: times as UTC date-times (microseconds), start_source as text.
+    #Synced videos of an older vt.csv (no start_source) keep their saved start: it is not asked again.
+    for col in ("vid_start_date", "Timestamp"):
+        vt[col] = pd.to_datetime(vt[col], format = "mixed", utc = True, errors = "coerce")
+        if vt[col].dt.unit in ("s", "ms"):
+            vt[col] = vt[col].dt.as_unit("us")
+    vt["video_offset"] = pd.to_numeric(vt["video_offset"], errors = "coerce")
+    vt["set"] = pd.to_numeric(vt["set"], errors = "coerce").fillna(0).astype(int)
+    if "start_source" not in vt.columns:
+        vt["start_source"] = None
+    vt["start_source"] = vt["start_source"].astype(object)
+    old_synced = (vt["set"] == 1) & vt["Timestamp"].notna() & vt["start_source"].isna()
+    vt.loc[old_synced, "start_source"] = "vt.csv"
+    return vt
+
+def save_vt(dat):
+    #Save the video-times table (vt.csv) in the video directory
+    if dat.view_only:
+        print("View only mode - vt not saved")
+        return
+    dat.vt.to_csv(dat.wd + "/vt.csv", index = False)
+
+def set_camera_start(dat, video_name, start, source):
+    #Save the confirmed camera time of the first frame (in vt.csv). A synced video keeps its sync
+    #(start on the data clock); only its offset to the camera clock is updated.
+    row = vt_row(dat, video_name)
+    start = pd.Timestamp(start).round("us")
+    dat.vt.loc[row, "Timestamp"] = start
+    dat.vt.loc[row, "start_source"] = source
+    if vt_is_set(dat, row):
+        dat.vt.loc[row, "video_offset"] = (dat.vt.loc[row, "vid_start_date"] - start).total_seconds()
+    save_vt(dat)
+    print(f"{video_name}: first frame at {format_time(start)} (camera clock, {source})")
+
+def _atoms(f, end):
+    #Walk the boxes (atoms) of an MP4/MOV file between the current position and 'end'
+    while f.tell() + 8 <= end:
+        start = f.tell()
+        size, kind = struct.unpack(">I4s", f.read(8))
+        header_size = 8
+        if size == 1:
+            size = struct.unpack(">Q", f.read(8))[0]
+            header_size = 16
+        elif size == 0:
+            size = end - start
+        if size < header_size:
+            return
+        yield kind, start, size, header_size
+        f.seek(start + size)
+
+def read_header_creation_time(video_path):
+    #Creation time stored in an MP4/MOV header (movie header 'mvhd', UTC), or None
+    try:
+        file_size = os.path.getsize(video_path)
+        with open(video_path, "rb") as f:
+            for kind, start, size, header_size in _atoms(f, file_size):
+                if kind != b"moov":
+                    continue
+                f.seek(start + header_size)
+                for kind2, start2, size2, header_size2 in _atoms(f, start + size):
+                    if kind2 == b"mvhd":
+                        f.seek(start2 + header_size2)
+                        version = f.read(1)[0]
+                        f.read(3) #flags
+                        seconds = struct.unpack(">Q" if version == 1 else ">I", f.read(8 if version == 1 else 4))[0]
+                        if seconds == 0:
+                            return None
+                        return pd.Timestamp(datetime(1904, 1, 1, tzinfo = timezone.utc) + timedelta(seconds = seconds))
+                return None
+    except (OSError, struct.error, IndexError, OverflowError) as e:
+        print(f"Could not read the header of {video_path}: {e}")
+    return None
+
+def video_duration(path):
+    #Length of a video in seconds (frame count / frame rate), or None if it cannot be read
+    cap = cv2.VideoCapture(path)
+    n, fps = cap.get(cv2.CAP_PROP_FRAME_COUNT), cap.get(cv2.CAP_PROP_FPS)
+    cap.release()
+    return n / fps if fps > 0 else None
+
+def clip_number(video_name):
+    #Clip number in a file name: the last number, e.g. "REC_0010.mp4" -> 10. None if there is none.
+    numbers = re.findall(r"\d+", os.path.splitext(video_name)[0])
+    return int(numbers[-1]) if numbers else None
+
+def file_time_starts(dat, kind):
+    #First-frame times of all videos in the folder from their files: kind "creation" (MP4/MOV header time,
+    #else the file creation time) or "modified" (file modified time = end of the recording, minus the length).
+    #Returns {video: (start or None, duration or None)}
+    starts = {}
+    for video in list_videos(dat.wd):
+        path = dat.wd + "/" + video
+        duration = video_duration(path)
+        if kind == "creation":
+            start = read_header_creation_time(path)
+            if start is None:
+                start = pd.to_datetime(os.path.getctime(path), unit = "s", utc = True)
+        else:
+            start = None if duration is None else \
+                    pd.to_datetime(os.path.getmtime(path), unit = "s", utc = True) - pd.Timedelta(seconds = duration)
+        starts[video] = (start, duration)
+    return starts
+
+def file_time_problem(dat, video_name, kind, starts):
+    #Why a file-based start time of a video does not make sense (None if it does): the video must end
+    #before the next one starts, and a creation time after the last change of the file means a copied file.
+    start, duration = starts[video_name]
+    if start is None:
+        return "not available"
+    if kind == "creation":
+        modified = pd.to_datetime(os.path.getmtime(dat.wd + "/" + video_name), unit = "s", utc = True)
+        if start > modified + pd.Timedelta(seconds = 2):
+            return f"it is later than the file's modified time ({format_time(modified)}) - the file was probably copied"
+    videos = list(starts)
+    i = videos.index(video_name)
+    for a, b in ((i - 1, i), (i, i + 1)):
+        if 0 <= a and b < len(videos):
+            (start_a, dur_a), (start_b, _) = starts[videos[a]], starts[videos[b]]
+            if start_a is not None and start_b is not None and dur_a is not None \
+                    and (start_b - start_a).total_seconds() < dur_a - 2:
+                return (f"{videos[a]} and {videos[b]} would start only {(start_b - start_a).total_seconds():.0f} s apart, "
+                        f"but {videos[a]} is {dur_a:.0f} s long")
+    return None
+
+def clip_number_guess(dat, video_name, duration):
+    #Rough start from the nearest video with a confirmed start: its start plus its length for every clip
+    #number in between (or, from a later video, back by this video's length per clip). Returns (start, note) or (None, None).
+    videos = list_videos(dat.wd)
+    i = videos.index(video_name)
+    def clips_between(a, b, ia, ib):
+        na, nb = clip_number(a), clip_number(b)
+        return (nb - na) if (na is not None and nb is not None and nb > na) else (ib - ia)
+    for j in range(i - 1, -1, -1):
+        start = camera_start(dat, videos[j])
+        dur_j = video_duration(dat.wd + "/" + videos[j])
+        if start is not None and dur_j is not None:
+            k = clips_between(videos[j], video_name, j, i)
+            return (start + pd.Timedelta(seconds = k * dur_j),
+                    f"Rough guess: start of {videos[j]} + {k} x its length ({dur_j/60:.1f} min) - CHECK IT against the time on the frame.")
+    for j in range(i + 1, len(videos)):
+        start = camera_start(dat, videos[j])
+        if start is not None and duration is not None:
+            k = clips_between(video_name, videos[j], i, j)
+            return (start - pd.Timedelta(seconds = k * duration),
+                    f"Rough guess: start of {videos[j]} - {k} x the length of this video ({duration/60:.1f} min) - CHECK IT against the time on the frame.")
+    return None, None
+
+def estimate_start(dat, video_name, duration, file_starts = None):
+    #Estimate of the camera time of the first frame, tried in this order:
+    #  1. the creation time (MP4/MOV header, else file creation time), if it makes sense
+    #  2. the file modified time minus the video length (the camera finished writing at the last frame), if it makes sense
+    #  3. a guess from a neighbouring video with a confirmed start, its length and the clip numbers
+    #file_starts: optional {kind: file_time_starts(dat, kind)} already worked out (saves reading every file again)
+    #Returns (start or None, source, note for the user).
+    notes = []
+    for kind, text in (("creation", "the file creation time (as the first frame)"),
+                       ("modified", "the file modified time minus the video length (the camera writes the file until the last frame)")):
+        starts = file_starts[kind] if file_starts and kind in file_starts else file_time_starts(dat, kind)
+        problem = file_time_problem(dat, video_name, kind, starts)
+        if problem is None:
+            return starts[video_name][0], kind, f"Estimate from {text} - check it against the time on the frame."
+        notes.append(f"{kind} time: {problem}")
+    start, note = clip_number_guess(dat, video_name, duration)
+    if start is not None:
+        return start, "clip_number", note
+    return None, None, "No estimate (" + "; ".join(notes) + "). Type the time shown on the frame."
+
+def frame_photo(image, width):
+    #A video frame (BGR) as a tkinter image, scaled to 'width' pixels
+    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    height = int(image.shape[0] * width / image.shape[1])
+    return ImageTk.PhotoImage(Image.fromarray(cv2.resize(image, (width, height))))
+
+def ask_start_time(root, dat, video_name, path, duration):
+    #Window to enter the camera time of the first frame of a video (once per video). Shows the first
+    #frame and pre-fills an estimate from the file times (see estimate_start).
+    #Returns (start, source): the estimate's source if it was kept, "typed" if edited. None if cancelled.
     result = []
+    w = tk.Toplevel(root)
+    w.title("Video start time - " + video_name)
+    w.attributes('-topmost', True)
+    w.geometry("+20+0")
+    cap = cv2.VideoCapture(path)
+    s, first = cap.read()
+    cap.release()
 
-    tk.Label(w, justify = "left", padx = 10, pady = 10, text =
-             f"The timestamp of {video_name} {problem}.\n\n"
-             f"Video creation time (metadata):   {format_time(metadata_creation)} UTC\n"
-             f"Expected creation time:               {format_time(expected_creation)} UTC\n"
-             f"Difference:                                    {gap:+.2f} s\n\n"
-             f"Expected = {reason}.").pack(anchor = "w")
+    tk.Label(w, justify = "left", padx = 10, pady = 6, text =
+             "Enter the date and time of the FIRST frame of this video (shown below), on the camera clock (UTC).\n"
+             "This is asked once per video. Syncing the video with the data is done afterwards (SYNC).").pack(anchor = "w")
+    if s:
+        #As large as fits on the screen with the text and buttons
+        width = max(480, min(960, int((w.winfo_screenheight() - 300) * first.shape[1] / first.shape[0])))
+        photo = frame_photo(first, width)
+        tk.Label(w, image = photo).pack(padx = 10)
+        w.photo = photo
 
-    def use_auto():
-        result.append(expected_start)
-        w.destroy()
-    tk.Button(w, text = "Use auto timestamp (" + format_time(expected_creation) + ")", command = use_auto).pack(fill = "x", padx = 10, pady = 4)
-
-    #Manual entry of the video creation time - starts at the best known (expected) creation time
-    manual = tk.Frame(w)
-    manual.pack(fill = "x", padx = 10, pady = 4)
-    tk.Label(manual, text = "Video creation time (UTC):").pack(side = "left")
-    entry = tk.Entry(manual, width = 26)
-    entry.insert(0, format_time(expected_creation))
+    note = tk.Label(w, justify = "left", padx = 10, pady = 4, text = "", wraplength = 860)
+    note.pack(anchor = "w")
+    manual = tk.Frame(w, padx = 10, pady = 4)
+    manual.pack(anchor = "w")
+    tk.Label(manual, text = "First frame (camera clock, UTC):").pack(side = "left")
+    entry_var = tk.StringVar(w)
+    entry = tk.Entry(manual, width = 26, textvariable = entry_var)
     entry.pack(side = "left", padx = 5)
-    def use_manual():
-        text = entry.get().strip()
+    tk.Label(manual, text = "YYYY-MM-DD HH:MM:SS.fff").pack(side = "left")
+
+    estimate = list(estimate_start(dat, video_name, duration))
+    note.configure(text = estimate[2])
+    if estimate[0] is not None:
+        entry_var.set(format_time(estimate[0]))
+
+    def confirm():
+        text = entry_var.get().strip()
         try:
             chosen = pd.to_datetime(text, utc = True)
         except (ValueError, TypeError):
             chosen = pd.NaT
         if pd.isna(chosen):
-            messagebox.showwarning("Video timestamp check", f"'{text}' is not a valid time.\nUse the format YYYY-MM-DD HH:MM:SS.fff", parent = w)
+            messagebox.showwarning("Video start time", f"'{text}' is not a valid time.\nUse the format YYYY-MM-DD HH:MM:SS.fff", parent = w)
             return
-        result.append(chosen + shift) #creation time -> data clock
+        if estimate[0] is not None and text == format_time(estimate[0]):
+            result.append((estimate[0], estimate[1]))
+        else:
+            result.append((chosen, "typed"))
         w.destroy()
-    tk.Button(manual, text = "Use time entered", command = use_manual).pack(side = "left")
-    entry.bind("<Return>", lambda event: use_manual())
 
-    #Keep the metadata time (closing the window does the same)
-    tk.Button(w, text = "Keep metadata time", command = w.destroy).pack(fill = "x", padx = 10, pady = (4, 10))
-
-    w.grab_set() #Answer this window before using the main window
+    buttons = tk.Frame(w, pady = 8)
+    buttons.pack()
+    tk.Button(buttons, text = "Confirm", width = 12, command = confirm).pack(side = "left", padx = 5)
+    tk.Button(buttons, text = "Cancel", width = 12, command = w.destroy).pack(side = "left", padx = 5)
+    entry.bind("<Return>", lambda event: confirm())
     entry.focus_set()
-    self.wait_window(w)
+    w.grab_set()
+    root.wait_window(w)
+    give_back_focus(root)
     return result[0] if result else None
+
+def confirm_video_start(root, dat, video_name, path, duration):
+    #Make sure a video has a confirmed camera start time (asks the first time). Returns the start or None.
+    start = camera_start(dat, video_name)
+    if start is not None:
+        return start
+    answer = ask_start_time(root, dat, video_name, path, duration)
+    if answer is None:
+        return None
+    set_camera_start(dat, video_name, *answer)
+    return answer[0]
+
+def show_frame_number(dat):
+    #Move the trackbar (and its frame counter) to the frame shown. Its own callback ignores this
+    #(same frame), so the frame is not read again - cheap enough to do on every frame, also during playback.
+    try:
+        if int(dat.tbar.get()) != dat.frame:
+            dat.tbar.set(dat.frame)
+    except (AttributeError, tk.TclError):
+        pass
+
+def give_back_focus(widget):
+    #After a pop-up window closes, make the main window active again. Otherwise Windows may leave no
+    #VANTAGE window active, and the mouse wheel (zoom on the plots) does nothing until the user clicks in it.
+    try:
+        top = widget.winfo_toplevel()
+        top.lift()
+        top.focus_force()
+    except (AttributeError, tk.TclError):
+        pass
 
 def ask_boris_codes(self, behaviours, defaults, summary, label_col):
     #Window to set the number used for each BORIS behaviour in the (numeric) label column.
@@ -246,36 +477,13 @@ def ask_boris_codes(self, behaviours, defaults, summary, label_col):
 
     w.grab_set()
     self.wait_window(w)
+    give_back_focus(self)
     return result[0] if result else None
-
-def read_video_last_date(dat, path = None, frame_count = None, fps = None):
-    #Read the video timestamp (POSIX seconds) from the file metadata with ffprobe.
-    #Falls back to the file's modified time (the end of the clip) if there is no creation time.
-    #By default this is for the loaded video (dat.vid1); pass path/frame_count/fps for another video.
-    path = dat.vid1 if path is None else path
-    frame_count = dat.frame_count if frame_count is None else frame_count
-    fps = dat.fps if fps is None else fps
-    ffprobe_command = ['ffprobe', '-v', 'quiet', '-print_format', 'json', '-show_format', path]
-    try:
-        metadata = json.loads(subprocess.check_output(ffprobe_command, stderr=subprocess.STDOUT).decode('utf-8'))
-        creation_time = metadata.get('format', {}).get('tags', {}).get('creation_time')
-    except (subprocess.CalledProcessError, FileNotFoundError, ValueError) as e:
-        print("ffprobe error:", e)
-        creation_time = None
-
-    if creation_time is None:
-        print('no creation time')
-        return os.path.getmtime(path)
-
-    print("last date (i.e. creation time): " + str(pd.to_datetime(creation_time,utc = utc)))
-    last_date = pd.to_datetime(creation_time,utc = utc).timestamp()
-    if dat.vid_creation_time.get() == 1:
-        #Creation time is the FIRST frame - move it to the end of the clip
-        last_date = last_date + frame_count / fps
-    return last_date
 
 def vt_is_set(dat, row):
     #True if the video in this row of vt.csv has been synced
+    if row is None:
+        return False
     is_set = dat.vt.loc[row, "set"]
     return pd.notna(is_set) and int(is_set) == 1
 
@@ -283,22 +491,26 @@ def nearest_synced_offset(dat, row):
     #Video offset of the nearest synced video in vt.csv: the closest one before this row
     #(as when stepping through the videos with Next), otherwise the closest one after it.
     #Returns (offset, video name), or (current offset, None) if no video has been synced.
+    #Synced videos with a confirmed start time are used first.
     order = list(range(row - 1, -1, -1)) + list(range(row + 1, len(dat.vt)))
-    for r in order:
-        if vt_is_set(dat, r):
-            return dat.vt.loc[r, "vid_start_date"] - dat.vt.loc[r, "Timestamp"], dat.vt.loc[r, "vid"]
+    for need_confirmed in (True, False):
+        for r in order:
+            if vt_is_set(dat, r) and pd.notna(dat.vt.loc[r, "Timestamp"]) and (vt_start_confirmed(dat, r) or not need_confirmed):
+                return dat.vt.loc[r, "vid_start_date"] - dat.vt.loc[r, "Timestamp"], dat.vt.loc[r, "vid"]
     return pd.Timedelta(dat.video_offset), None
 
 def video_clocks(dat):
     #Start time (data clock) and frame rate of every video in the video directory, without loading them.
     # - Synced videos use vt.csv
-    # - Other videos use their metadata time plus the offset of the nearest synced video, unless that
+    # - Other videos use their confirmed camera start time plus the offset of the nearest synced video
+    # - Videos without a confirmed start use the estimate of the start-time window (file times), unless that
     #   does not follow on from the previous video (more than vid_gap_tolerance seconds off): successive
     #   clips follow each other with no gap, so the end of the previous video is used instead
     #   (the 'auto timestamp' of the Next video check)
     #Returns {video: (start, fps, how)} where how is None for synced videos, otherwise a description.
     #Videos that cannot be read are left out.
     tolerance = getattr(dat, "vid_gap_tolerance", 2.0) #seconds
+    file_starts = {kind: file_time_starts(dat, kind) for kind in ("creation", "modified")}
     clocks = {}
     prev_end = None
     prev_name = None
@@ -317,10 +529,19 @@ def video_clocks(dat):
             start, how = dat.vt.loc[row, "vid_start_date"], None
         else:
             offset, source = nearest_synced_offset(dat, row)
-            last_date = read_video_last_date(dat, path, frame_count, fps)
-            start = pd.to_datetime(last_date, unit = 's', utc = utc) + offset
-            how = f"metadata + offset of {source or 'current video'}"
-            if prev_end is not None and abs((start - prev_end).total_seconds()) > tolerance:
+            cam = camera_start(dat, video_name)
+            confirmed = cam is not None     #a start confirmed by the user is trusted; an estimate must follow on
+            if confirmed:
+                start = cam + offset
+                how = f"confirmed start + offset of {source or 'current video'}"
+            else:
+                cam, kind, note = estimate_start(dat, video_name, frame_count / fps, file_starts)
+                start = None if cam is None else cam + offset
+                how = f"estimated start ({kind}) + offset of {source or 'current video'}"
+            if start is None and prev_end is None:
+                print(f"{video_name}: no start time - skipped")
+                continue
+            if start is None or (not confirmed and prev_end is not None and abs((start - prev_end).total_seconds()) > tolerance):
                 start = prev_end
                 how = f"auto - end of {prev_name} (metadata did not fit)"
         clocks[video_name] = (start, fps, how)
@@ -352,10 +573,10 @@ def rows_at_times(dat, times):
 
 def resolve_video_start(dat, video_name):
     #Set dat.vid_start_date (and dat.video_offset) for a video:
-    #from vt.csv if the video has been synced, otherwise from the metadata time plus the current offset
+    #from vt.csv if the video has been synced, otherwise from its camera start time (dat.cam_start)
+    #plus the offset of the nearest synced video
     row = vt_row(dat, video_name)
-    is_set = dat.vt.loc[row, "set"]
-    if pd.notna(is_set) and int(is_set) == 1:
+    if vt_is_set(dat, row):
         dat.vid_date_set = 1
         dat.vid_start_date = dat.vt.loc[row, "vid_start_date"]
         print(f"Video start date: {dat.vid_start_date}")
@@ -363,11 +584,14 @@ def resolve_video_start(dat, video_name):
         print("offset: " + str(dat.video_offset))
     else:
         dat.vid_date_set = 0
-        dat.vid_start_date = pd.to_datetime(dat.vid_last_date ,unit = 's',utc = utc)
-        print("original date: " + str(dat.vid_start_date))
-        dat.vid_start_date = dat.vid_start_date + dat.video_offset
-        print("offset: " + str(dat.video_offset))
+        dat.video_offset, source = nearest_synced_offset(dat, row)
+        dat.vid_start_date = dat.cam_start + dat.video_offset
+        print("camera start: " + str(dat.cam_start))
+        print("offset: " + str(dat.video_offset) + (f" (from {source})" if source else ""))
         print("adjusted date: " + str(dat.vid_start_date))
+    #Where the labels of this video are on the data: moved with the video when it is synced (apply_sync).
+    #A temporary sync (preview_sync) does not move them.
+    dat.label_start = dat.vid_start_date
 
 def run_ffmpeg(self, ffmpeg_command, title, fcount, n_files):
     #Run an ffmpeg command while showing a progress window with a Cancel button.
@@ -419,6 +643,66 @@ def run_ffmpeg(self, ffmpeg_command, title, fcount, n_files):
         return False
     return True
 
+def squash_dive_starts(img, fps, window = 10, min_gap = 20):
+    #Dive starts in a squashed video image (BGR, one pixel column per frame). The camera image gets darker
+    #(less red) when the bird dives. The red channel is smoothed over 'window' seconds, and the levels come from
+    #this video's own range: a dive starts where the light falls into the lowest third, after it has been in the
+    #highest third since the previous dive (for the first dive: anywhere above the lowest third), at least
+    #'min_gap' seconds after the previous dive start. The start is moved back to where the steep fall began.
+    #Returns (frames of the dive starts, note) - the note says why nothing was found.
+    b, g, r = cv2.split(img)
+    red = cv2.GaussianBlur(r, (11,11), 0)[-1, :].astype(float)
+    val = pd.Series(red).rolling(int(round(fps*window)), min_periods = 1).mean().values
+    low, high = np.percentile(val, 2), np.percentile(val, 98)
+    span = high - low
+    if span < 20:
+        return [], f"the light in the video hardly changes (red level {low:.0f}-{high:.0f})"
+    low_th = low + span/3
+    high_th = low + 2*span/3
+    steep = -span/600                  #a steep fall in light (about -0.25 per frame for a range of 150)
+    slope = np.diff(val, prepend = val[0])
+    starts = []
+    need = low_th                      #level the light must reach before the next dive can start
+    armed = False
+    last = None
+    for i in range(len(val)):
+        if val[i] > need:
+            armed = True
+        elif armed and val[i] < low_th and (last is None or i - last > fps*min_gap):
+            j = i
+            while j > 0 and slope[j] <= steep:
+                j -= 1
+            starts.append(j)
+            last = i
+            armed = False
+            need = high_th
+    return starts, f"{len(starts)} dive starts found (red level {low:.0f}-{high:.0f})"
+
+def match_dive_gaps(video_s, data_s, max_diff = 3.0):
+    #Where do the gaps between the video's dive starts (seconds into the video) fit the gaps between the dive
+    #starts in the data (seconds)? Every run of consecutive data dives is scored by the mean difference of the gaps.
+    #A match is accepted if it is within 'max_diff' seconds and clearly better (at most half) than the next best.
+    #Returns {"ok", "j", "best", "second", "shift"}: video dive k = data dive j + k, and 'shift' is the data
+    #time (seconds, same zero as data_s) of the video's frame 0, averaged over all matched dives.
+    video_s = np.asarray(video_s, dtype = float)
+    data_s = np.asarray(data_s, dtype = float)
+    n = len(video_s)
+    result = {"ok": False, "j": None, "best": None, "second": None, "shift": None}
+    if n < 3 or len(data_s) < n:
+        return result
+    vg = np.diff(video_s)
+    tg = np.diff(data_s)
+    scores = np.array([np.mean(np.abs(tg[j:j + n - 1] - vg)) for j in range(len(data_s) - n + 1)])
+    order = np.argsort(scores)
+    j = int(order[0])
+    result["j"] = j
+    result["best"] = float(scores[j])
+    result["second"] = float(scores[order[1]]) if len(order) > 1 else None
+    result["shift"] = float(np.mean(data_s[j:j + n] - video_s))
+    result["ok"] = result["best"] <= max_diff and (result["second"] is None or result["second"] >= 2*result["best"]) \
+                   and not (result["second"] is not None and result["second"] == 0)
+    return result
+
 def link_columns_as_object(dat):
     #The video link columns hold text ("NA", "", file names), numbers (frames) and times (vid_time).
     #pandas 3 does not allow mixing these in a text or number column, so keep them as general 'object' columns
@@ -450,8 +734,12 @@ def apply_sync(dat):
     dur = dat.frame_count/dat.fps
     print(f"Duration: {dur}")
 
-    idx_start1 = row_at_time(dat, dat.vid_start_date)
-    idx_end1 = row_at_time(dat, dat.vid_start_date + timedelta(seconds = dur))
+    #Rows the video's labels are on now (not moved by a temporary sync - see preview_sync)
+    label_start = getattr(dat, "label_start", None)
+    if label_start is None:
+        label_start = dat.vid_start_date
+    idx_start1 = row_at_time(dat, label_start)
+    idx_end1 = row_at_time(dat, label_start + timedelta(seconds = dur))
 
     #Save any previous annotations, then clear the rows covered by the video
     label_col = dat.df.columns.get_loc(dat.current_label_col)
@@ -491,6 +779,32 @@ def apply_sync(dat):
     #Put the saved annotations back at the new position (as far as the data goes)
     n_hold = min(len(pce_hold), len(dat.df) - idx_start2)
     dat.df.iloc[idx_start2:idx_start2 + n_hold, label_col] = pce_hold.values[:n_hold]
+    dat.label_start = dat.vid_start_date
+
+def preview_sync(dat, title, message):
+    #Temporary sync (auto and manual dive sync): line the current video frame up with the selected data point
+    #(dat.IMU_date) on screen only. Nothing is saved: vt.csv, the labels and the data link columns stay as they
+    #are, and the SYNC button stays red. The user fine-tunes (video frame + middle click on the data) and
+    #presses SYNC to save the sync (apply_sync).
+    shift = dat.IMU_date - dat.frame_date
+    dat.vid_start_date = dat.vid_start_date + shift
+    dat.video_offset = pd.Timedelta(dat.video_offset) + shift
+    dat.frame_date = dat.frame_date + shift
+    dat.vid_date_set = 0
+    try:
+        dat.btn_SYNC.configure(bg = 'red')
+    except (AttributeError, tk.TclError):
+        pass
+    print(f"Temporary sync: video moved by {shift.total_seconds():+.2f} s (not saved - press SYNC to save)")
+    #Dashed line on the matched point; the zoom plot centres on the frame shown (solid line)
+    dat.select_point(dat.IMU_date)
+    try:
+        dat.redraw_zoom()
+        dat.follow_frame(dat.frame_date)
+    except AttributeError: #Nothing plotted yet
+        pass
+    showinfo(title = title, message = message + "\n\nThis is a temporary sync - it is not saved yet. Fine-tune it: "
+             "move the video to a clear event, middle-click the matching point in the data, then press SYNC.")
 
 class Menu_functions_FILE(Data_Frame):
 
@@ -694,14 +1008,36 @@ class Menu_functions_FILE(Data_Frame):
             dat.btn_SYNC.configure(bg = 'red')
 
 class Menu_functions_VIDEO(Data_Frame):
-    def creation_time(self,dat):
-        #Check which option is chosen from the menu and print the approriate warning
-        if dat.vid_creation_time.get():
-            showinfo(title='Creation time',message='Creation time is the FIRST frame of the video')
-        else:
-            showinfo(title='Creation time',message='Creation time is the LAST frame of the video')
+    def confirm_start_times(self,dat):
+        #Confirm the camera start time of every video that has not been confirmed yet, one after the other.
+        if dat.wd is None or not hasattr(dat, "vt"):
+            showinfo(title='Video start times', message="Set the video directory first")
+            return
+        todo = [v for v in list_videos(dat.wd) if camera_start(dat, v) is None]
+        if not todo:
+            showinfo(title='Video start times', message="All videos have a confirmed start time")
+            return
+        n_asked = n_skipped = 0
+        for video in todo:
+            path = dat.wd + "/" + video
+            duration = video_duration(path)
+            if duration is None:
+                print(f"Could not read {video} - skipped")
+                n_skipped += 1
+                continue
+            answer = ask_start_time(self, dat, video, path, duration)
+            if answer is None:
+                n_skipped += 1
+                if not tk.messagebox.askyesno("Video start times", f"{video} skipped. Go on with the next video?"):
+                    break
+                continue
+            set_camera_start(dat, video, *answer)
+            n_asked += 1
+        message = f"Start times: {n_asked} confirmed, {n_skipped} skipped."
+        print(message)
+        showinfo(title='Video start times', message=message)
 
-    def load_avi(self,dat,filename = "",expected_start = None,expected_end = None):
+    def load_avi(self,dat,filename = ""):
         ############
         # load_avi #
         ############
@@ -739,8 +1075,13 @@ class Menu_functions_VIDEO(Data_Frame):
             showinfo(title='Video error', message=f"Could not read {video_name}")
             return
 
-        #Get the timestamp time from the video metadata
-        dat.vid_last_date = read_video_last_date(dat)
+        #Camera time of the first frame - confirmed by the user the first time the video is used
+        cam_start = confirm_video_start(self, dat, video_name, filename, dat.frame_count / dat.fps)
+        if cam_start is None:
+            print(f"{video_name} not loaded - its start time was not confirmed")
+            return
+        dat.cam_start = cam_start
+        dat.vid_last_date = cam_start.timestamp() #(kept for the config file and the squash dive finder)
 
         videos = list_videos(dat.wd)
         dat.v_num = videos.index(video_name) if video_name in videos else 0
@@ -750,36 +1091,8 @@ class Menu_functions_VIDEO(Data_Frame):
 
         resolve_video_start(dat, video_name)
 
-        #Sanity check (only for videos that have not been manually synced):
-        #successive clips are assumed to follow each other with no gap,
-        #so this clip should start where the previous clip ended (Next video),
-        #or end where the following clip started (Previous video)
-        if dat.vid_date_set == 0:
-            if expected_start is not None:
-                neighbour_msg = "does not follow on from the previous video"
-                reason_msg = "end of previous video"
-            elif expected_end is not None:
-                expected_start = expected_end - pd.Timedelta(seconds = dat.frame_count / dat.fps)
-                neighbour_msg = "does not run up to the start of the following video"
-                reason_msg = "start of following video minus this video's duration"
-            if expected_start is not None:
-                tolerance = getattr(dat, "vid_gap_tolerance", 2.0) #seconds
-                gap = (dat.vid_start_date - expected_start).total_seconds()
-                print(f"Expected start: {expected_start} (gap {gap:+.2f} s)")
-                if abs(gap) > tolerance:
-                    #Ask: auto (expected) time, a typed time, or keep the metadata time
-                    chosen = ask_video_start(self, dat, video_name, neighbour_msg, reason_msg, expected_start)
-                    if chosen is not None:
-                        dat.vid_start_date = chosen
-                        #Keep the stored metadata time consistent with the corrected start
-                        dat.vid_last_date = (chosen - pd.Timedelta(dat.video_offset)).timestamp()
-                        print("start date overridden: " + str(dat.vid_start_date))
-                    else:
-                        print("metadata start date kept")
-
-        dat.frame_date=dat.vid_start_date
-
         dat.frame = 1
+        dat.frame_date = dat.vid_start_date + timedelta(seconds = dat.frame / dat.fps)   #time of the frame shown
         dat.vid.set(1,dat.frame)
         s, dat.image = dat.vid.read()
         if not s:
@@ -805,8 +1118,11 @@ class Menu_functions_VIDEO(Data_Frame):
         #Nav Bar
         # define the callback function for the trackbar
         def on_trackbar(ival):
-            dat.frame = int(ival)
-            dat.vid.set(1,int(ival))
+            #Only when the trackbar is moved to another frame - not when it follows the video (show_frame_number)
+            if int(float(ival)) == dat.frame:
+                return
+            dat.frame = int(float(ival))
+            dat.vid.set(1,dat.frame)
             Keyboard_functions.plot_frame(self,dat)
 
         dat.tbar = tk.Scale(from_=0, to=dat.vid.get(cv2.CAP_PROP_FRAME_COUNT)-1, orient=tk.HORIZONTAL, command=on_trackbar, showvalue= 1,length = dat.video_frame.winfo_width())
@@ -862,7 +1178,8 @@ class Menu_functions_VIDEO(Data_Frame):
                     ts_diff = pd.DataFrame(image_mean.values,columns = ["val"]) #Smoothed values of the red channel
                     ts_diff['frame'] = range(len(ts_diff))
                     ts_diff['sq_seconds'] = pd.to_timedelta(ts_diff.frame/fps, unit = 's')
-                    ts_diff[dat.time_col_string] = dat.vid_start_date + ts_diff['sq_seconds']
+                    #Same time resolution as the data (pandas 3 does not merge 'us' with 'ns' times)
+                    ts_diff[dat.time_col_string] = (dat.vid_start_date + ts_diff['sq_seconds']).astype(dat.df[dat.time_col_string].dtype)
                     ts_diff =  ts_diff[[dat.time_col_string,'val']]
 
                     #Normalize the val column
@@ -887,6 +1204,15 @@ class Menu_functions_VIDEO(Data_Frame):
             dat.clamp_window()
             dat.redraw_zoom()
             self.update()
+        #The dashed line (the data point SYNC matches the video frame to) moves to the first frame of the new
+        #video, so pressing SYNC straight away keeps the video where it is shown
+        if dat.df_loaded:
+            dat.select_point(dat.frame_date)
+            try:
+                dat.redraw_zoom()
+                dat.follow_frame(dat.frame_date)
+            except AttributeError: #Nothing plotted yet
+                pass
         #Add button to synchronize time
         Menu_functions_FILE.add_synch_button(self,dat)
 
@@ -965,9 +1291,7 @@ class Menu_functions_VIDEO(Data_Frame):
         if os.path.exists(vt_file):
             print("vt file already present")
             print('reading: ' + vt_file)
-            self.vt = pd.read_csv(vt_file)
-            self.vt["vid_start_date"] = pd.to_datetime(self.vt["vid_start_date"],format = "mixed",utc =utc)
-            self.vt["Timestamp"] = pd.to_datetime(self.vt["Timestamp"],format = "mixed",utc =utc)
+            self.vt = prepare_vt(pd.read_csv(vt_file))
             self.vt_present = True
             if (self.vt["set"] == 1).any():
                 print("date already set")
@@ -983,7 +1307,7 @@ class Menu_functions_VIDEO(Data_Frame):
                         new_df[col] = np.nan
                 self.vt = pd.concat([self.vt, new_df], ignore_index=True)
                 print(f"Added {len(new_rows)} new file(s)")
-                self.vt = self.vt.sort_values(by='vid').reset_index(drop=True)
+                self.vt = prepare_vt(self.vt.sort_values(by='vid').reset_index(drop=True))
                 self.vt.to_csv(vt_file,index = False)
                 print("vt file UPDATED")
 
@@ -997,12 +1321,10 @@ class Menu_functions_VIDEO(Data_Frame):
                 self.vt.to_csv(vt_file,index = False)
                 print("vt file UPDATED")
         else:
-            vt = pd.DataFrame(columns = ("vid","vid_start_date","Timestamp","video_offset","set"))
-            vt["vid"] = files_avi
-            vt["vid_start_date"] = "NA"
-            vt["Timestamp"] = "NA"
-            vt["video_offset"] = "NA"
-            vt["set"] = 0
+            #Timestamp = camera time of the first frame (confirmed once per video), start_source = where it came from
+            vt = pd.DataFrame({"vid": files_avi, "vid_start_date": pd.NaT, "Timestamp": pd.NaT,
+                               "video_offset": np.nan, "set": 0, "start_source": None})
+            vt = prepare_vt(vt)
             vt.to_csv(vt_file,index = False)
             print("vt file created")
             self.vt = vt
@@ -1134,10 +1456,12 @@ class Menu_functions_PLOT(Data_Frame):
         dat.ax_zoom.legend(loc='center left', bbox_to_anchor=(0.85, 0.9))
         dat.ax_zoom.set_xlabel('X-axis Label')
 
-        dat.vline3 = dat.ax_zoom.axvline(x = dat.df.iloc[dat.sub_min,dat.time_col],color = 'green')
+        dat.vline3 = dat.ax_zoom.axvline(x = dat.df.iloc[dat.sub_min,dat.time_col],color = 'green', linestyle = '--')
 
         #Attach a function to the button press event in the main plot
         dat.figure_canvas_zoom.mpl_connect("scroll_event", dat.zoom_scroll)
+        dat.figure_canvas_zoom.mpl_connect("draw_event", dat.on_zoom_draw)    #keeps the frame line (solid green) drawn
+        dat.frame_line = None
         dat.figure_canvas_zoom.mpl_connect("button_press_event", dat.zoom_zoom)
         dat.figure_canvas_zoom.get_tk_widget().grid(column = 0, row = 0)
 
@@ -1750,7 +2074,6 @@ class Menu_functions_ANALYSIS(Data_Frame):
                     showinfo("Dive sync ERROR","Can't synch, time difference is too large")
                 #Synch the data
                 else:
-                    showinfo("Dive sync SUCCESFUL","Time synchronized, please check to make sure")
                     #point the IMU to the right point
                     d1time = dive.loc[dive['dive_num'] == udives[d_hold],dat.time_col_string].reset_index()
                     dat.IMU_date = d1time.loc[0,dat.time_col_string]
@@ -1759,8 +2082,10 @@ class Menu_functions_ANALYSIS(Data_Frame):
                     dat.frame = dat.d1a
                     dat.vid.set(1,dat.frame)
                     Keyboard_functions.plot_frame(self,dat)
-                    #Synchronise the time
-                    apply_sync(dat)
+                    #Temporary sync - the user fine-tunes and presses SYNC
+                    w2.destroy()
+                    preview_sync(dat, "Dive sync SUCCESSFUL", "Sync successful to within about a second.")
+                    return
 
                 w2.destroy()
 
@@ -1833,136 +2158,63 @@ class Menu_functions_ANALYSIS(Data_Frame):
             btn_dclose.pack()
 
     def synch_dives_auto(self,dat):
+        #Sync the video with the data by matching the dives seen in the video (squashed image: the image gets
+        #darker as the bird dives) to the dives in the data: the pattern of time gaps between the dive starts.
+        title = 'Sync dives (AUTO)'
         if not dat.video_loaded:
-            showinfo(title='Synch ERROR',message="Load a video first")
+            showinfo(title=title,message="Load a video first")
             return
         if 'dpoint' not in dat.df.columns or 'dive_dur' not in dat.df.columns:
-            showinfo(title='Synch ERROR',message="Find dives first (Functions - Find dives)")
+            showinfo(title=title,message="Find dives first (Functions - Find dives)")
             return
         pre,ext = os.path.splitext(dat.vid1)
         squash_file = pre + "_squash.jpg"
-        if os.path.exists(squash_file):
-            img= cv2.imread(squash_file,1)
-            if img.shape[1] < img.shape[0]:
-                showinfo(title='Image ERROR',message="ERROR - image shape seems to be incorrect")
-                print("ERROR - image shape seems to be incorrect")
+        if not os.path.exists(squash_file):
+            showinfo(title=title,message="Squash the video file first")
+            return
+        img = cv2.imread(squash_file,1)
+        if img is None or img.shape[1] < img.shape[0]:
+            showinfo(title=title,message="The squashed image could not be read or its shape seems to be incorrect")
+            return
+
+        #Dive starts in the video (frames) and in the data (dives longer than 20 s)
+        frames, note = squash_dive_starts(img, dat.fps)
+        video_s = np.array(frames, dtype = float) / dat.fps
+        print("Video dive starts (s): " + ", ".join(f"{s:.1f}" for s in video_s) + f"  - {note}")
+        if len(frames) < 3:
+            showinfo(title=title,message=f"Not enough dives found in the video to match ({note}). "
+                                         f"At least 3 dive starts are needed - sync this video manually.")
+            return
+        dive_times = dat.df.loc[(dat.df['dpoint'] == 1) & (pd.to_numeric(dat.df['dive_dur'], errors = 'coerce') > 20), dat.time_col_string]
+        dive_times = dive_times.sort_values().reset_index(drop = True)
+        if len(dive_times) < len(frames):
+            showinfo(title=title,message=f"Only {len(dive_times)} dives longer than 20 s in the data - not enough to match {len(frames)} video dives")
+            return
+        t0 = dive_times.iloc[0]
+        data_s = (dive_times - t0).dt.total_seconds().values
+
+        m = match_dive_gaps(video_s, data_s)
+        print(f"Best match: {m['best']:.2f} s (next best {m['second']:.2f} s)" if m['second'] is not None else f"Best match: {m['best']:.2f} s")
+        if not m["ok"]:
+            if m["best"] > 3:
+                why = f"the best match is {m['best']:.1f} s off on average (at most 3 s is accepted)"
             else:
-                #Split the colour image into channels (blue, green, red)
-                b, g, r = cv2.split(img)
-                #We only use the red channel and blur it to reduce noise
-                blur = cv2.GaussianBlur(r,(11,11),0)  #blur image to reduce noise
-                #Save the frame rate
-                fps = dat.fps
-                #Choose a window to smooth the data over
-                window = 10
-                #Specificy the minimum dive duration (i.e. minimum time between dive starts)
-                dive_duration = 20
+                why = f"the best match ({m['best']:.1f} s) is not clearly better than the next best ({m['second']:.1f} s)"
+            showinfo(title=title,message=f"Could not match the {len(frames)} dives in the video to the data: {why}. Sync this video manually.")
+            return
+        j = m["j"]
+        print("Matched data dives: " + ", ".join(str(t) for t in dive_times.iloc[j:j + len(frames)]))
 
-                #Get a rolling mean of the red channel values over the chosen window
-                #(every row of the squashed image holds the same values, so one row is enough)
-                image_mean = pd.DataFrame(blur[-1,:]).rolling(fps*window).mean()
+        #Point the video at the second dive start and the data at the time it matches (averaged over all matched dives)
+        dat.frame = int(frames[1])
+        dat.vid.set(1,dat.frame)
+        Keyboard_functions.plot_frame(self,dat)
+        dat.IMU_date = t0 + pd.Timedelta(seconds = m["shift"] + video_s[1])
+        print(f"Video frame {dat.frame} = {dat.IMU_date} (mean gap difference {m['best']:.2f} s)")
 
-                #Create a dataframe of the values and assign frame numbers
-                ts_diff = pd.DataFrame(image_mean.values,columns = ["val"]) #Smoothed values of the red channel
-                #Get the slope of the values
-                ts_diff['val_slope'] = ts_diff['val'].diff()
-                ts_diff['raw'] = blur[0,:]                                 #Raw values
-                ts_diff['frame'] = range(len(ts_diff))                      #Frame number
-                ts_diff['dive'] = 0                                         #Dive start indicator (0 or 1)
-                ts_diff['seconds'] = pd.to_timedelta(ts_diff.frame/fps, unit = 's')
-                #Calculate the timestamp by using the creation date of the file
-                ts_diff[dat.time_col_string] = pd.to_datetime(dat.vid_last_date ,unit = 's',utc = utc) + ts_diff['seconds']
-
-                #Normalize the values for later plotting
-                ts_diff['val_norm'] = (ts_diff['val'] - np.min(ts_diff['val'])) / (np.max(ts_diff['val']) - np.min(ts_diff['val']))
-
-                #Find values where the smoothed values go below a threshold
-                small_th = 50
-                small_val = np.where(ts_diff.val < small_th)[0]
-
-                #We also set an upper threshold where values have to cross before a new low value can be chosen
-                large_th = 100
-
-                #Assign identifiers to monitor if values are within our chosen margins (see for-loop below)
-                prev_dive = 0
-                next_high = 0
-
-                #An empty list to keep the row indices where we identify dive starts
-                dive_starts = []
-                ts_diff['dive'] = 0
-
-                #Loop through all the small values and see if they are elligible to be dive starts
-                for i in range(len(small_val)-1):
-                    row = small_val[i]
-                    #Continue if the value has increased sufficiently
-                    if row > next_high:
-                        dur = row - prev_dive
-                        #We only save the row index if the value changed from high (large_th) to low (small_th) and the duration to the previous valid point is long enough (dive_dur)
-                        if (prev_dive == 0) or (dur > fps*dive_duration):
-                            #Now we look for the point where the dive starts
-                            #We look for a change in slope - i.e. rapid change in light conditions as the bird dives
-                            for islope in range(row,prev_dive,-1):
-                                if ts_diff.val_slope[islope] > -0.25:
-                                    i_start = islope
-
-                                    dive_starts.append(i_start)
-                                    prev_dive = row
-                                    ts_diff.loc[i_start,"dive"] = 1
-                                    break
-
-                            next_high = ts_diff.val[row:len(ts_diff)] > large_th
-                            if not next_high.any():
-                                break
-                            next_high = next_high[next_high == True].index[0]
-                #Finally - we get the time difference between the identified dive starts to compare to the TDR data
-                vdiff = ts_diff[ts_diff.dive == 1]
-                if len(vdiff) < 2:
-                    print("could not find match - fewer than two dives found in the video")
-                    return
-                #Save the time of the seconds dive start (the first dive start will have a diff value of 0 and will be skipped below)
-                v_frame = vdiff.reset_index().loc[1,'frame']
-                #Now calculate the time difference between the dive starts
-                vdiff = vdiff[dat.time_col_string].diff().dt.total_seconds().fillna(0).astype(int)
-
-                print("Video dive times")
-                print(vdiff)
-
-                #Get dive start times from TDR data
-                dive_df = dat.df[dat.df['dpoint'] == 1 ].reset_index()
-                dive_df = dive_df[dive_df['dive_dur'] > 20].reset_index()
-
-                tdrdiff = dive_df[dat.time_col_string].diff().dt.total_seconds().fillna(0).astype(int)
-
-                min_diff = 9999
-                i_min = 0
-                for i in range(len(tdrdiff) - (len(vdiff)-1)):
-                    i_diff = (np.mean(abs(tdrdiff[i:i+(len(vdiff)-1)].values - vdiff[1:len(vdiff)].values)))
-                    if i_diff < min_diff:
-                        min_diff = i_diff
-                        i_min = i
-                if min_diff <= 1:
-                    df_row = dat.df[dat.df[dat.time_col_string] == dive_df.loc[i_min, dat.time_col_string]].index.tolist()[0]
-
-                    #point the IMU to the right point
-                    dat.IMU_date = dat.df.loc[df_row,dat.time_col_string]
-                    print(f"IMU Date: {dat.IMU_date}")
-
-                    #point the vid to the right point
-                    dat.frame = v_frame
-                    dat.vid.set(1,dat.frame)
-                    print(f"Video Frame: {dat.frame}")
-                    Keyboard_functions.plot_frame(self,dat)
-                    print(f"Video Start Date: {dat.vid_start_date}")
-                    print(f"Video Frame Date: {dat.frame_date}")
-
-                    #Set the time
-                    Button_functions.set_time(dat)
-
-                else:
-                    print("could not find match")
-
-        else:
-            showinfo(title='Synch ERROR',message="Squash the video file first")
+        #Temporary sync - the user fine-tunes and presses SYNC
+        preview_sync(dat, title, f"Sync successful to within about a second ({len(frames)} dives matched, "
+                                 f"gaps {m['best']:.1f} s apart on average).")
 
     def pce_navigate(self,dat):
         #Create a new window with options
@@ -2258,8 +2510,15 @@ class Menu_functions_EXPORT(Data_Frame):
                 print(f"Could not read {video_file} - skipped")
                 continue
 
-            #Get the video start time
-            dat.vid_last_date = read_video_last_date(dat)
+            #Get the video start time: the confirmed camera start, else the estimate from the file times
+            cam = camera_start(dat, video_file)
+            if cam is None:
+                cam = estimate_start(dat, video_file, dat.frame_count / dat.fps)[0]
+            if cam is None:
+                print(f"{video_file}: no start time - skipped (use Video - Confirm video start times...)")
+                continue
+            dat.cam_start = cam
+            dat.vid_last_date = cam.timestamp()
             resolve_video_start(dat, video_file)
             dat.frame = 0
             dat.frame_date=dat.vid_start_date
@@ -2854,19 +3113,8 @@ class Button_functions(Data_Frame):
             print("This is the " + ("last" if step > 0 else "first") + " video")
             return
 
-        #Timestamp sanity check: successive clips follow each other with no gap, so
-        #the next clip should start where the current one ends (start + duration), and
-        #the previous clip should end where the current one starts
-        expected_start = None
-        expected_end = None
-        if current in videos:
-            if step > 0:
-                expected_start = dat.vid_start_date + pd.Timedelta(seconds = dat.frame_count / dat.fps)
-            else:
-                expected_end = dat.vid_start_date
-
         print(videos[i])
-        Menu_functions_VIDEO.load_avi(self, dat, dat.wd + "/" + videos[i], expected_start = expected_start, expected_end = expected_end)
+        Menu_functions_VIDEO.load_avi(self, dat, dat.wd + "/" + videos[i])
 
     def rst_video(self):
         self.frame = 0
@@ -3060,11 +3308,8 @@ class Keyboard_functions(Data_Frame):
             frame_count = dat.frame_count - 1
             while (dat.frame < frame_count and dat.playing == True):
                 dat.frame = dat.frame + 1
-                Keyboard_functions.plot_frame(self,dat) #Plot the selected image
+                Keyboard_functions.plot_frame(self,dat) #Plot the selected image (the data plot follows it)
                 self.update()
-
-                dat.sub_max = dat.sub_max + 1
-                dat.sub_min = dat.sub_min + 1
             dat.tbar.set(dat.frame)
             dat.playing = False
         else:
@@ -3077,11 +3322,8 @@ class Keyboard_functions(Data_Frame):
             while (dat.frame > 0 and dat.playing == True):
                 dat.frame = dat.frame - 1
                 dat.vid.set(1,dat.frame)
-                Keyboard_functions.plot_frame(self,dat) #Plot the selected image
+                Keyboard_functions.plot_frame(self,dat) #Plot the selected image (the data plot follows it)
                 self.update()
-
-                dat.sub_max = dat.sub_max - 1
-                dat.sub_min = dat.sub_min - 1
 
             dat.playing = False
         else:
@@ -3089,26 +3331,16 @@ class Keyboard_functions(Data_Frame):
             self.update()
 
     def frame_fwd(self,dat):
-        if dat.frame < dat.frame_count:
+        if dat.frame < dat.frame_count - 1:
             dat.frame = dat.frame + 1
             dat.vid.set(1,dat.frame)
-            Keyboard_functions.plot_frame(self,dat)
-
-            #Move the plotted data window forwards
-            if dat.sub_max < len(dat.df) - 1:
-                dat.sub_max = dat.sub_max + 1
-                dat.sub_min = dat.sub_min + 1
-            dat.redraw_zoom(green_at = dat.frame_date)
+            Keyboard_functions.plot_frame(self,dat)    #the data plot follows the frame (follow_frame)
             dat.redraw_audio(marker = True)
 
             self.update()
 
     def frame_bkwd(self,dat):
         if dat.frame > 0:
-            #Move the plotted data window backwards
-            if dat.sub_min > 2:
-                dat.sub_min = dat.sub_min - 1
-                dat.sub_max = dat.sub_max - 1
             dat.frame = dat.frame - 1
             dat.vid.set(1,dat.frame)
             Keyboard_functions.plot_frame(self,dat)
@@ -3373,4 +3605,6 @@ class Keyboard_functions(Data_Frame):
 
             dat.panel.configure(image = image)
             dat.panel.image = image
+            show_frame_number(dat)
+            dat.follow_frame(dat.frame_date)
 

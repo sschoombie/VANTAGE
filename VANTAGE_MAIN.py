@@ -145,7 +145,7 @@ class App(tk.Tk):
         camera_menu.add_radiobutton(label="Little Leonardo", variable=IMU_dat.cam_type, value="LL",command=lambda: print(f"Selected camera type: {IMU_dat.cam_type.get()}"))
 
         videomenu.add_command(label="Load wav...", command=lambda:Menu_functions_VIDEO.load_audio(self,IMU_dat))
-        videomenu.add_checkbutton(label="Creation time (Start)", variable=IMU_dat.vid_creation_time, command=lambda:Menu_functions_VIDEO.creation_time(self,IMU_dat))
+        videomenu.add_command(label="Confirm video start times...", command=lambda:Menu_functions_VIDEO.confirm_start_times(self,IMU_dat))
         
         # Filter menu #
 
