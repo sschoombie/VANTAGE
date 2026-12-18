@@ -34,20 +34,6 @@ if "%PY_FOUND%"=="" (
 
 echo Using Python: %PY_FOUND%
 
-REM ===== Check ffmpeg =====
-ffmpeg -version >nul 2>&1
-IF %ERRORLEVEL% NEQ 0 (
-    echo.
-    echo FFmpeg is not installed or not in PATH.
-    echo Please install FFmpeg from:
-    echo https://ffmpeg.org/download.html
-    echo After installation, make sure ffmpeg.exe is in your system PATH.
-    pause
-    exit /b
-)
-
-echo FFmpeg is installed.
-
 REM ===== Create virtual environment =====
 IF NOT EXIST %VENV_NAME% (
     echo Creating virtual environment...

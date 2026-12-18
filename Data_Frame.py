@@ -66,6 +66,8 @@ class Data_Frame:
         self.audio_present = False         #Flag to see if audio is loaded
         self.video_loaded = False          #Flag to see if video has been loaded
         self.df_loaded = False             #Flag to see if data has been loaded
+        self.video_only = False            #True when labelling videos without TS data (placeholder data is shown)
+        self.video_only_videos = []        #Videos covered by the placeholder data
         self.dives_loaded = False          #Flag to see if dives have been loaded
         self.out_file_loaded = False       #Flag to see if OUT file have been loaded
         self.bwd_set = False               #video directory set?
@@ -127,10 +129,26 @@ class Data_Frame:
         else:
             self.zoom_int = 1
 
+    scaled_plot_cols = ()     #columns plotted scaled 0-1 (the video frame metrics - set by VANTAGE_FUNCTIONS)
+
     def plot_columns(self, ax, rows):
-        #Plot each selected column (p_cols) against time for the given row positions, skipping NA values
+        #Plot each selected column (p_cols) against time for the given row positions, skipping NA values.
+        #Video frame metrics are scaled 0-1 over the whole data (raw values stay in the data), and their line
+        #breaks where no video covers the data.
         x_all = self.df.iloc[rows, self.time_col]
         for col in self.p_cols:
+            name = self.df.columns[col]
+            if name in self.scaled_plot_cols:
+                #Range: 0.5-99.5 % of the values (set with the metrics), else the whole range; clipped to 0-1
+                lo, hi = getattr(self, "plot_ranges", {}).get(name, (None, None))
+                if lo is None:
+                    whole = pd.to_numeric(self.df.iloc[:, col], errors = "coerce")
+                    lo, hi = whole.min(), whole.max()
+                if pd.isna(lo):
+                    continue      #no video covers the data (yet)
+                y = ((pd.to_numeric(self.df.iloc[rows, col], errors = "coerce") - lo) / (hi - lo if hi > lo else 1)).clip(0, 1)
+                ax.plot(x_all, y, label = f"{name} (0-1)")
+                continue
             y_data = self.df.iloc[rows, col]
             non_na_mask = ~y_data.isna()
             ax.plot(x_all[non_na_mask], y_data[non_na_mask], label=self.df.columns[col])
@@ -242,18 +260,18 @@ class Data_Frame:
                 self.vline_aud = self.ax_audio.axvline(x = self.audio.iloc[self.aud_point,1],color = 'red')
             self.figure_audio.canvas.draw()
 
+    def select_point(self, when):
+        #Select a time on the data, as a middle click does: the dashed green line, and the point SYNC matches
+        #the current video frame to (IMU_date)
+        self.IMU_date = when
+        self.zoom_idx = int((np.abs(self.df.iloc[:,self.time_col] - when)).argmin())
+        self.zoom_ipick = pd.Timestamp(when).floor("us").to_pydatetime()
+
     def nearest_row(self, event):
         #Row position and time in the data closest to a mouse click on a plot
         ipick = mdates.num2date(event.xdata,utc)
         idx = (np.abs(self.df.iloc[:,self.time_col] - ipick)).argmin()
         return idx, ipick
-
-    def select_point(self, when):
-        #Select a time on the data, as a middle click does: the dashed green line, and the point SYNC matches
-        #the current video frame to (dat.IMU_date)
-        self.IMU_date = when
-        self.zoom_idx = int((np.abs(self.df.iloc[:,self.time_col] - when)).argmin())
-        self.zoom_ipick = pd.Timestamp(when).to_pydatetime()
 
     #########################################################
     # Mouse events                                          #

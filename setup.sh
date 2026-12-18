@@ -43,20 +43,6 @@ fi
 
 echo "Using Python: $PY_FOUND"
 
-# ===== Check FFmpeg =====
-if ! command -v ffmpeg >/dev/null 2>&1; then
-    echo ""
-    echo "FFmpeg is not installed or not in PATH."
-    echo "Install via your package manager, e.g.:"
-    echo "  Ubuntu/Debian: sudo apt install ffmpeg"
-    echo "  Fedora:        sudo dnf install ffmpeg"
-    echo "  Arch:          sudo pacman -S ffmpeg"
-    echo "  macOS (brew):  brew install ffmpeg"
-    exit 1
-fi
-
-echo "FFmpeg is installed."
-
 # ===== Create virtual environment =====
 if [ ! -d "$VENV_NAME" ]; then
     echo "Creating virtual environment..."

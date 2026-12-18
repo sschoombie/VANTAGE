@@ -4,6 +4,8 @@ import matplotlib
 matplotlib.use('TkAgg')
 
 import sys
+import importlib
+import traceback
 
 import platform
 if platform.system() == 'Windows':
@@ -17,13 +19,32 @@ elif platform.system() == 'Linux':
 #They should be in the same folder as this (MAIN) script.
 from Data_Frame import Data_Frame, DebugWindow
 
+import VANTAGE_FUNCTIONS
 from VANTAGE_FUNCTIONS import (Menu_functions_FILE, Menu_functions_VIDEO, Menu_functions_PLOT,
                                Menu_functions_ANALYSIS, Menu_functions_ANNOTATE, Menu_functions_EXPORT,
                                Menu_functions_MODEL, Menu_functions_CHEATSHEETS, Button_functions,
                                Keyboard_functions)
+#The classes above, by name: re-pointed to the new code when VANTAGE_FUNCTIONS.py is reloaded (reload_functions)
+FUNCTION_CLASSES = ("Menu_functions_FILE", "Menu_functions_VIDEO", "Menu_functions_PLOT", "Menu_functions_ANALYSIS",
+                    "Menu_functions_ANNOTATE", "Menu_functions_EXPORT", "Menu_functions_MODEL",
+                    "Menu_functions_CHEATSHEETS", "Button_functions", "Keyboard_functions")
+
+def reload_functions():
+    #Load VANTAGE_FUNCTIONS.py again (after editing it) without restarting VANTAGE or losing the loaded data.
+    #The menus and keys use the new code from now on (they look the classes up by name when used). Windows and
+    #buttons that are already open keep the old code until they are opened again.
+    try:
+        importlib.reload(VANTAGE_FUNCTIONS)
+    except Exception:
+        traceback.print_exc()
+        print("Functions NOT reloaded - fix the error in VANTAGE_FUNCTIONS.py and reload again")
+        return False
+    globals().update({name: getattr(VANTAGE_FUNCTIONS, name) for name in FUNCTION_CLASSES})
+    print("Functions reloaded successfully")
+    return True
 
 #Version number
-vnum = "_1.03"
+vnum = "_" + VANTAGE_FUNCTIONS.VANTAGE_VERSION
 
 class App(tk.Tk):
     def __init__(self):
@@ -128,6 +149,12 @@ class App(tk.Tk):
         IMU_dat.filemenu.add_command(label="View data", command=lambda:Menu_functions_FILE.view_data(self,IMU_dat))
 
         IMU_dat.filemenu.add_separator()
+        IMU_dat.filemenu.add_command(label="Save session...", command=lambda:VANTAGE_FUNCTIONS.save_session(self,IMU_dat)) #Data, video directory, analysis steps, plots, video and frame
+        IMU_dat.filemenu.add_command(label="Load session...", command=lambda:VANTAGE_FUNCTIONS.load_session(self,IMU_dat))
+        recentmenu = tk.Menu(IMU_dat.filemenu, tearoff = 0)
+        recentmenu.configure(postcommand = lambda:VANTAGE_FUNCTIONS.fill_recent_menu(self,IMU_dat,recentmenu))
+        IMU_dat.filemenu.add_cascade(label="Recent sessions", menu=recentmenu)
+        IMU_dat.filemenu.add_separator()
         IMU_dat.filemenu.add_command(label="Exit", command=lambda:Menu_functions_FILE.f_quit(self,IMU_dat))
 
         #############
@@ -137,15 +164,14 @@ class App(tk.Tk):
         menu.add_cascade(label="Video", menu=videomenu)
         videomenu.add_command(label="Load video...", command=lambda:Menu_functions_VIDEO.load_avi(self,IMU_dat))
         videomenu.add_command(label="Set video directory...", command=lambda:Menu_functions_VIDEO.save_wd(IMU_dat))
-        videomenu.add_command(label = "Convert video to mp4", command = lambda: Menu_functions_VIDEO.convert_video(self,IMU_dat))
-        videomenu.add_command(label = "Fix MOV indexing", command = lambda: Menu_functions_VIDEO.fix_video_index(self,IMU_dat))
-        camera_menu = tk.Menu(videomenu, tearoff=0)
-        videomenu.add_cascade(label="Camera Type", menu=camera_menu)
-        camera_menu.add_radiobutton(label="Zoolog Solutions", variable=IMU_dat.cam_type, value="ZS",command=lambda: print(f"Selected camera type: {IMU_dat.cam_type.get()}"))
-        camera_menu.add_radiobutton(label="Little Leonardo", variable=IMU_dat.cam_type, value="LL",command=lambda: print(f"Selected camera type: {IMU_dat.cam_type.get()}"))
-
-        videomenu.add_command(label="Load wav...", command=lambda:Menu_functions_VIDEO.load_audio(self,IMU_dat))
-        videomenu.add_command(label="Confirm video start times...", command=lambda:Menu_functions_VIDEO.confirm_start_times(self,IMU_dat))
+        #Hidden for now (the functions are kept): Camera Type, Load wav..., Confirm video start times...
+        #The camera type stays at its default (Zoolog Solutions).
+        # camera_menu = tk.Menu(videomenu, tearoff=0)
+        # videomenu.add_cascade(label="Camera Type", menu=camera_menu)
+        # camera_menu.add_radiobutton(label="Zoolog Solutions", variable=IMU_dat.cam_type, value="ZS",command=lambda: print(f"Selected camera type: {IMU_dat.cam_type.get()}"))
+        # camera_menu.add_radiobutton(label="Little Leonardo", variable=IMU_dat.cam_type, value="LL",command=lambda: print(f"Selected camera type: {IMU_dat.cam_type.get()}"))
+        # videomenu.add_command(label="Load wav...", command=lambda:Menu_functions_VIDEO.load_audio(self,IMU_dat))
+        # videomenu.add_command(label="Confirm video start times...", command=lambda:Menu_functions_VIDEO.confirm_start_times(self,IMU_dat))
         
         # Filter menu #
 
@@ -170,6 +196,7 @@ class App(tk.Tk):
         analysismenu.add_command(label = "Sync dives (Manual)", command = lambda:Menu_functions_ANALYSIS.sync_dives_manual(self,IMU_dat)) #Find dives manual method
         analysismenu.add_command(label = "Sync dives (AUTO)", command = lambda:Menu_functions_ANALYSIS.synch_dives_auto(self,IMU_dat)) #Find dives manual method
         analysismenu.add_command(label = "Navigate events", command = lambda:Menu_functions_ANALYSIS.pce_navigate(self,IMU_dat)) #Export ALL PCE images
+        analysismenu.add_command(label = "Reload FUNCTIONS", command = reload_functions) #Use the edited VANTAGE_FUNCTIONS.py without restarting
 
         #add a submenu under analysis menu
         analysis_submenu = tk.Menu(analysismenu,tearoff = 0)
@@ -184,8 +211,11 @@ class App(tk.Tk):
         #Add a checkbotton to see if
         annotatemenu.add_command(label = "Annotation column", command = lambda:Menu_functions_ANNOTATE.choose_annotation_col(self,IMU_dat)) #Video Squash
         annotatemenu.add_checkbutton(label="Annotate selection", variable=IMU_dat.annotate_selection, command = lambda:Menu_functions_ANNOTATE.selection_warning(self,IMU_dat))
+        annotatemenu.add_command(label = "Label names...", command = lambda:Menu_functions_ANNOTATE.label_names(self,IMU_dat)) #Names of the label codes (label_scheme.json)
+        annotatemenu.add_command(label = "Observer...", command = lambda:Menu_functions_ANNOTATE.change_observer(self,IMU_dat)) #Who is labelling (saved with each label)
         annotatemenu.add_separator()
         annotatemenu.add_command(label = "Import BORIS labels", command = lambda:Menu_functions_ANNOTATE.import_boris(self,IMU_dat)) #Labels from a BORIS export file
+        annotatemenu.add_command(label = "Import labels from OUT file...", command = lambda:Menu_functions_ANNOTATE.import_out_labels(self,IMU_dat)) #Row labels of an older VANTAGE onto the video frames
 
         ###################
         # Export menu #
@@ -193,9 +223,9 @@ class App(tk.Tk):
         pcemenu = tk.Menu(menu,tearoff = 0)
         menu.add_cascade(label = "Export", menu = pcemenu)
         pcemenu.add_command(label="Export events", command=lambda:Menu_functions_EXPORT.export_events(self,IMU_dat))
-        pcemenu.add_command(label="Export config", command=lambda:Menu_functions_EXPORT.export_config(IMU_dat))
         pcemenu.add_command(label = "Export annotated images", command = lambda:Menu_functions_EXPORT.export_annotated(self,IMU_dat)) #Export ALL PCE images
         pcemenu.add_command(label = "Export YOLO images", command = lambda:Menu_functions_EXPORT.export_yolo(self,IMU_dat)) #Export ALL PCE images
+        pcemenu.add_command(label = "Export COCO dataset...", command = lambda:Menu_functions_EXPORT.export_coco(self,IMU_dat)) #Labelled frames + annotations.json for deep learning
 
         # #########
         # # Model #
